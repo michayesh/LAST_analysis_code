@@ -44,7 +44,7 @@ def load_csv_files(folder: str) -> tuple[list[pd.DataFrame], list[str]]:
     if not csv_files:
         print(f"No CSV files found in: {folder}")
         sys.exit(1)
-
+    csv_files.sort()
     dataframes = []
     series_labels = []
     for csv_file in csv_files:
