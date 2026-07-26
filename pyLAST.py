@@ -56,6 +56,22 @@ TABCOLORS = 'tab:red', 'tab:blue', 'tab:green', 'tab:orange', 'tab:purple', 'tab
 MOUNT_COLORS = {"1": "red", "2": "green", "3": "blue", "4": "brown", "5": "pink", "6": "gray",
           "7": "purple", "8": "orange", "9": "olive", "10": "cyan"}  # per mount  
 CROPIDS =[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+
+# Default crops to show in the fwhm-vs-airmass scatter plot.
+# Hardcoded selection: center crops + a few corner/edge crops for spatial spread.
+DEFAULT_SCATTER_CROPIDS = [9, 10, 15, 16, 1, 6, 19, 24]
+# DEFAULT_SCATTER_CROPIDS = [9, 10, 15, 16] # center crops
+
+# Distinct colors for crops within a single telescope subplot
+CROP_SCATTER_COLORS = [
+    'red', 'blue', 'green', 'orange', 'purple', 'brown',
+    'magenta', 'cyan', 'olive', 'black',
+    'darkgoldenrod', 'teal', 'crimson', 'navy', 'darkorange',
+    'darkviolet', 'deeppink', 'darkcyan', 'sienna', 'gray',
+    'lime', 'indigo', 'salmon', 'slateblue'
+]
+
+
 # constraints for fitting focus -temperature slopes 
 CONSTRAINTS =(-20., 23., 16., 0.1)   #first 2 are the rigid slope limits, the third is the center and the 4th is the weight
 FOVDICT ={'tl':[5, 6, 12],
@@ -660,6 +676,8 @@ def plot_imq_metrics_vs_airmass(df:pd.DataFrame,fwhm_percentile:float,
     plt.savefig(os.path.join(outdir, f'ImageQualityMetrics_vs_airmass.png'))
 
     return
+
+
 def generate_list_from_df_groups(df:pd.DataFrame,variable:str)->list:
     """
     Generates a list of dataframes from groups of a data frame grouped by a variable
@@ -855,6 +873,79 @@ def plot_property_vs_cropid_per_mount(vals:float,val_stds:float,
     ax.set_title(f'Mount {mountnum}: {property_name[0]} stats {time_span_stamp[1]} - {time_span_stamp[2]}', fontsize = 18)
     plt.savefig(os.path.join(outdir,f'M{mountnum} {property_name[0]}'+'_cropid_stats.png'))
     return
+
+
+def plot_fwhm_vs_airmass_per_mount(mountnum: int, tel_dfs: list, time_span_stamp: tuple,
+                                   outdir: str, cropids: list = None):
+    """
+    Plots, for each telescope in a mount, a scatter of crop fwhm vs. airmass,
+    restricted to a selected subset of crop_ids (one color per crop_id).
+    Layout: 2x2 grid of subplots, one per telescope (matches plot_mount_telescope_maps).
+
+    Parameters
+    ----------
+    mountnum : int
+        the mount number
+    tel_dfs : list
+        a 4-element list of per-telescope row-level DataFrames (one per telescope),
+        each containing at least the columns 'cropid', 'fwhm', 'airmass'
+    time_span_stamp : tuple
+        time_span_stamp[0] = time span string for file names
+        time_span_stamp[1,2] = start date:str, end date:str
+    outdir : str
+        output directory to save the plot
+    cropids : list, optional
+        list of crop_id values (1-24) to include in the scatter.
+        Defaults to DEFAULT_SCATTER_CROPIDS if not given.
+
+    Returns
+    -------
+    None
+    """
+    if cropids is None:
+        cropids = DEFAULT_SCATTER_CROPIDS
+
+    scfig, axs = plt.subplots(2, 2, figsize=(12, 10))
+    axs = axs.flatten()
+
+    for i, ax in enumerate(axs):  # loop on telescopes
+        if i >= len(tel_dfs):
+            ax.set_visible(False)
+            continue
+
+        tel = tel_dfs[i]
+        telnum = int(tel["camnum"].mean()) if "camnum" in tel.columns else i + 1
+
+        for j, cid in enumerate(cropids):
+            crop_data = tel[tel["cropid"] == cid]
+            if crop_data.empty:
+                continue
+            color = CROP_SCATTER_COLORS[j % len(CROP_SCATTER_COLORS)]
+            ax.scatter(
+                crop_data["airmass"],
+                crop_data["fwhm"],
+                s=6,
+                marker='o',
+                alpha=0.5,
+                color=color,
+                label=f'crop {cid}'
+            )
+
+        ax.set_title('Telscope %d FWHM vs airmass' % telnum, fontsize=14)
+        ax.set_xlabel('Airmass', fontsize=12)
+        ax.set_ylabel('FWHM [arcsec]', fontsize=12)
+        ax.grid(True)
+        ax.tick_params(axis='both', labelsize=10)
+        ax.legend(fontsize=8, loc='best', markerscale=2)
+
+    scfig.suptitle(
+        f"Mount {mountnum:d} {time_span_stamp[1]}-{time_span_stamp[2]} FWHM vs Airmass (selected crops)",
+        fontsize=16)
+    plt.tight_layout()
+    scfig_filename = 'mount_%d_%s_fwhm_vs_airmass_crops.png' % (mountnum, time_span_stamp[0])
+    scfig.savefig(os.path.join(outdir, scfig_filename))
+    return
+
 
 
 

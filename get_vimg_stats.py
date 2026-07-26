@@ -34,6 +34,11 @@ AXIS_RATIO_PROPERTY = ("mean axis ratio", "")
 MEAN_FWHM_PROPERTY = ("mean FWHM", "[arcsec]")
 TELSTATS_SUFFIX = "_telstats.csv"
 
+# Hardcoded list of crop_ids to show in the fwhm-vs-airmass scatter plot.
+# Center crops (9,10,15,16) plus corner crops (1,6,19,24) for spatial spread.
+# SCATTER_CROPIDS = [9, 10, 15, 16] # center
+SCATTER_CROPIDS = [1, 6, 19, 24] # corner
+
 
 def parse_args() -> tuple[str, str, bool]:
     """Parse and validate command-line arguments."""
@@ -73,7 +78,7 @@ def analyse_telescope(tel: pd.DataFrame, mountnum: int) -> dict:
     """Extract FWHM and axis ratio metrics from a single telescope's data.
 
     Returns a dict with keys: telnum, tel_label, telmean, telstd,
-    cropfwhm, cropsfwhm, axratio, telfwhm, telairmass.
+    cropfwhm, cropsfwhm, axratio, telfwhm, telairmass, tel_df.
     """
     tel = tel.copy()  # avoid SettingWithCopyWarning
     telnum = int(tel["camnum"].mean())
@@ -99,6 +104,9 @@ def analyse_telescope(tel: pd.DataFrame, mountnum: int) -> dict:
         "axratio": cropaxes_df["axratio"].values,
         "telfwhm": tel_obs_df["fwhm"]["mean"],
         "telairmass": tel_obs_df["airmass"]["mean"],
+        # raw per-observation rows (cropid, fwhm, airmass, ...), needed for the
+        # fwhm-vs-airmass scatter plot since that needs un-aggregated data
+        "tel_df": tel,
     }
 
 
@@ -121,6 +129,7 @@ def analyse_mount(mount: pd.DataFrame, outdir: str, time_span_stamp: tuple) -> l
         cropfwhm  = [r["cropfwhm"]  for r in tel_results]
         cropsfwhm = [r["cropsfwhm"] for r in tel_results]
         axratio   = [r["axratio"]   for r in tel_results]
+        tel_dfs   = [r["tel_df"]    for r in tel_results]
 
         pla.plot_property_vs_cropid_per_mount(
             vals=cropfwhm,
@@ -145,6 +154,14 @@ def analyse_mount(mount: pd.DataFrame, outdir: str, time_span_stamp: tuple) -> l
             property_name=AXIS_RATIO_PROPERTY,
             time_span_stamp=time_span_stamp,
             outdir=outdir,
+        )
+
+        pla.plot_fwhm_vs_airmass_per_mount(
+            mountnum=mountnum,
+            tel_dfs=tel_dfs,
+            time_span_stamp=time_span_stamp,
+            outdir=outdir,
+            cropids=SCATTER_CROPIDS,
         )
 
         plt.close("all")
