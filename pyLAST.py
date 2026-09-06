@@ -136,6 +136,7 @@ SCIENCE = LastDatabase(
         user = 'last_user',
         pw = 'physics',
         operdb = 'last.visit_images')
+# this is marvin
 last0 = LastDatabase(
     name = 'last0',
     host = '10.23.1.25',
@@ -143,6 +144,7 @@ last0 = LastDatabase(
     user = 'last_user',
     pw = 'physics',
     operdb = 'observatory_operation')
+# This is last0
 euclid = LastDatabase(
     name = 'euclid',
     host = '10.150.28.18',
