@@ -36,6 +36,7 @@ Dependencies:
 """
 
 import argparse
+import re
 import sys
 import warnings
 from pathlib import Path
@@ -364,6 +365,16 @@ def save_outputs(tbl, grid_x, grid_y, fwhm_grid, header, out_dir, basename=None)
 # --------------------------------------------------------------------------
 # Per-file processing
 # --------------------------------------------------------------------------
+def extract_focuser_position(file_name):
+    """Extract the focuser position from a file name of the form
+    '..._oof_ppppp_...', where ppppp is an integer. Returns the position
+    as an int, or None if the pattern isn't found."""
+    match = re.search(r"oof_(\d+)", file_name, flags=re.IGNORECASE)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
 def get_stem(in_path):
     """Strip all FITS-related suffixes (handles both '.fits' and '.fits.gz')
     from a file path, returning the bare stem."""
@@ -430,7 +441,68 @@ def process_file(fits_file, args, output_root=None):
     print(f"  {fits_path}")
     print(f"  {params_path}")
 
-    return out_dir
+    fwhm_p5, fwhm_p95 = np.percentile(tbl["fwhm"], [5, 95])
+    stats = dict(
+        file_name=in_path.name,
+        focuser_position=extract_focuser_position(in_path.name),
+        n_stars=len(tbl),
+        fwhm_median=float(np.median(tbl["fwhm"])),
+        fwhm_min=float(np.min(tbl["fwhm"])),
+        fwhm_max=float(np.max(tbl["fwhm"])),
+        fwhm_p5=float(fwhm_p5),
+        fwhm_p95=float(fwhm_p95),
+        out_dir=str(out_dir),
+    )
+    return out_dir, stats
+
+
+def save_summary_csv(stats_list, folder):
+    """Write a CSV of per-file FWHM median/min/max, indexed by file name,
+    into the given (parent) folder."""
+    folder = Path(folder)
+    summary_path = folder / "psf_fwhm_summary.csv"
+
+    summary_tbl = Table(rows=stats_list,
+                         names=["file_name", "focuser_position", "n_stars",
+                                "fwhm_median", "fwhm_min", "fwhm_max",
+                                "fwhm_p5", "fwhm_p95", "out_dir"])
+    summary_tbl.write(summary_path, format="csv", overwrite=True)
+
+    return summary_path
+
+
+def plot_focus_summary(stats_list, folder):
+    """Plot median FWHM (with a 5th-95th percentile band) as a function of
+    focuser position, using only files where a focuser position could be
+    extracted from the file name. Saves a PNG into the given folder and
+    returns its path, or None if fewer than 2 points have a focuser
+    position."""
+    usable = [s for s in stats_list if s.get("focuser_position") is not None]
+    if len(usable) < 2:
+        return None
+
+    usable = sorted(usable, key=lambda s: s["focuser_position"])
+    positions = [s["focuser_position"] for s in usable]
+    medians = [s["fwhm_median"] for s in usable]
+    p5 = [s["fwhm_p5"] for s in usable]
+    p95 = [s["fwhm_p95"] for s in usable]
+
+    fig, ax = plt.subplots(figsize=(8, 6))
+    ax.fill_between(positions, p5, p95, color="steelblue", alpha=0.25,
+                     label="5th-95th percentile")
+    ax.plot(positions, medians, "o-", color="steelblue", label="median FWHM")
+    ax.set_title("PSF FWHM vs focuser position")
+    ax.set_xlabel("Focuser position")
+    ax.set_ylabel("FWHM [pixels]")
+    ax.legend()
+
+    fig.tight_layout()
+    folder = Path(folder)
+    out_png = folder / "psf_fwhm_vs_focus.png"
+    fig.savefig(out_png, dpi=150)
+    plt.close(fig)
+
+    return out_png
 
 
 # --------------------------------------------------------------------------
@@ -488,10 +560,12 @@ def main():
     print(f"Found {len(fits_files)} FITS file(s) in {folder}")
 
     succeeded, failed = [], []
+    stats_list = []
     for fits_file in fits_files:
         try:
-            out_dir = process_file(fits_file, args, output_root=args.output_dir)
+            out_dir, stats = process_file(fits_file, args, output_root=args.output_dir)
             succeeded.append((fits_file, out_dir))
+            stats_list.append(stats)
         except Exception as e:
             print(f"  FAILED on {fits_file.name}: {e}")
             failed.append((fits_file, e))
@@ -502,6 +576,17 @@ def main():
         print(f"  OK   {fits_file.name} -> {out_dir}")
     for fits_file, e in failed:
         print(f"  FAIL {fits_file.name}: {e}")
+
+    if stats_list:
+        summary_path = save_summary_csv(stats_list, folder)
+        print(f"\nPer-file FWHM summary written to: {summary_path}")
+
+        focus_plot_path = plot_focus_summary(stats_list, folder)
+        if focus_plot_path is not None:
+            print(f"Focus-position summary plot written to: {focus_plot_path}")
+        else:
+            print("Skipped focus-position summary plot (fewer than 2 files "
+                  "with a detectable focuser position)")
 
 
 if __name__ == "__main__":
