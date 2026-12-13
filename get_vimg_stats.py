@@ -24,6 +24,7 @@ import os
 import sys
 from datetime import datetime
 
+import numpy as np
 import pandas as pd
 from matplotlib import pyplot as plt
 
@@ -36,16 +37,27 @@ VIMG_FWHM_PROPERTY = ("vimgFWHM", "[arcsec]")
 AXIS_RATIO_PROPERTY = ("mean axis ratio", "")
 MEAN_FWHM_PROPERTY = ("mean FWHM", "[arcsec]")
 TELSTATS_SUFFIX = "_telstats.csv"
+TELSTATS_YLIM = (0, 10)  # fixed y-axis range [arcsec] of the telescope summary plot
 DATE_FORMAT = "%d/%m/%y"
 
 # Crops are numbered 1..N_CROPS on each detector.
 N_CROPS = 24
 CROP_IDS = range(1, N_CROPS + 1)
 
+# Telescopes are numbered 1..N_TELS on each mount (camnum).
+N_TELS = 4
+TEL_IDS = range(1, N_TELS + 1)
+
 # Columns the analysis relies on; checked once up front so a schema change
 # fails loudly instead of as a KeyError inside every mount.
-REQUIRED_COLUMNS = {"mountnum", "camnum", "cropid", "fwhm", "airmass",
-                    "dateobs", "med_a", "med_b"}
+REQUIRED_COLUMNS = {"mountnum", "camnum", "cropid", "fwhm", "airmass", "dateobs"}
+
+# PSF axes, used only for the axis-ratio map. The new table (science_new) has
+# no med_a/med_b, so their absence skips that map instead of stopping the run.
+AXIS_COLUMNS = {"med_a", "med_b"}
+
+# Columns renamed in the new table, mapped back to the names used here.
+COLUMN_RENAMES = {"date_obs": "dateobs"}
 
 # Hardcoded list of crop_ids to show in the fwhm-vs-airmass scatter plot.
 # Center crops (9,10,15,16) or corner crops (1,6,19,24) for spatial spread.
@@ -53,6 +65,52 @@ REQUIRED_COLUMNS = {"mountnum", "camnum", "cropid", "fwhm", "airmass",
 SCATTER_CROPIDS = [1, 6, 19, 24]  # corner
 
 log = logging.getLogger("get_vimg_stats")
+
+
+# --- Logging ---
+
+class _ColorFormatter(logging.Formatter):
+    """Colour each message by level: INFO blue, WARNING yellow, ERROR red."""
+    COLORS = {
+        logging.DEBUG: "\033[90m",     # grey
+        logging.INFO: "\033[34m",      # blue
+        logging.WARNING: "\033[33m",   # yellow
+        logging.ERROR: "\033[31m",     # red
+        logging.CRITICAL: "\033[1;31m",
+    }
+    RESET = "\033[0m"
+
+    def format(self, record):
+        text = super().format(record)
+        color = self.COLORS.get(record.levelno)
+        return f"{color}{text}{self.RESET}" if color else text
+
+
+def setup_logging(verbose: bool) -> None:
+    """Send DEBUG/INFO to stdout and WARNING and above to stderr, coloured.
+
+    Most IDE consoles show everything on stderr in red, which made the INFO
+    messages look like errors. Set the NO_COLOR environment variable to turn
+    the colours off (e.g. when writing the output to a file).
+    """
+    fmt = "%(levelname)s: %(message)s"
+    formatter = (logging.Formatter(fmt) if os.environ.get("NO_COLOR")
+                 else _ColorFormatter(fmt))
+
+    to_stdout = logging.StreamHandler(sys.stdout)
+    to_stdout.addFilter(lambda r: r.levelno < logging.WARNING)
+    to_stderr = logging.StreamHandler(sys.stderr)
+    to_stderr.setLevel(logging.WARNING)
+
+    root = logging.getLogger()
+    root.handlers.clear()  # avoid doubled lines when re-run in the same console
+    for handler in (to_stdout, to_stderr):
+        handler.setFormatter(formatter)
+        root.addHandler(handler)
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+
+    # Keep third-party libraries quiet even in verbose mode.
+    logging.getLogger("matplotlib").setLevel(logging.WARNING)
 
 
 # --- Argument parsing ---
@@ -110,16 +168,26 @@ def setup_output_dirs(timestamp: str, time_span_stamp: tuple) -> tuple[str, str]
     return outdir, db_out_path
 
 
-def validate_vimg_df(df: pd.DataFrame) -> None:
-    """Exit with a clear message if the data is empty or missing columns."""
+def validate_vimg_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalise column names and exit with a clear message if the data is
+    empty or missing columns. Returns the (possibly renamed) DataFrame."""
     if df is None or df.empty:
         log.error("No visit-image data returned for the requested date range.")
         sys.exit(1)
+
+    renames = {new: old for new, old in COLUMN_RENAMES.items()
+               if new in df.columns and old not in df.columns}
+    df = df.rename(columns=renames)
 
     missing = REQUIRED_COLUMNS - set(df.columns)
     if missing:
         log.error("Visit-image data is missing columns: %s", ", ".join(sorted(missing)))
         sys.exit(1)
+
+    if not AXIS_COLUMNS <= set(df.columns):
+        log.info("No med_a/med_b columns: axis-ratio maps will be skipped.")
+
+    return df
 
 
 # --- Analysis ---
@@ -138,7 +206,10 @@ def analyse_telescope(tel: pd.DataFrame, mountnum: int, telnum: int) -> dict:
     # Axis ratio per image first, then averaged per crop: mean(a/b), not
     # mean(a)/mean(b). A zero or missing minor axis gives NaN, which the
     # mean skips, rather than inf.
-    tel["axratio"] = tel["med_a"] / tel["med_b"].where(tel["med_b"] > 0)
+    if AXIS_COLUMNS <= set(tel.columns):
+        tel["axratio"] = tel["med_a"] / tel["med_b"].where(tel["med_b"] > 0)
+    else:
+        tel["axratio"] = float("nan")
 
     by_crop = tel.groupby("cropid", observed=False)
     cropfwhm_df = by_crop["fwhm"].agg(["mean", "std"])
@@ -198,10 +269,30 @@ def analyse_mount(mount: pd.DataFrame, mountnum: int, outdir: str,
         log.warning("Mount %d: no telescopes analysed, skipping plots", mountnum)
         return tel_results
 
-    cropfwhm = [r["cropfwhm"] for r in tel_results]
-    cropsfwhm = [r["cropsfwhm"] for r in tel_results]
-    axratio = [r["axratio"] for r in tel_results]
-    tel_dfs = [r["tel_df"] for r in tel_results]
+    # The plots expect one entry per telescope slot (tel 1..N_TELS, in order).
+    # A telescope with no data, or whose analysis failed, gets all-NaN values
+    # and an empty DataFrame, so its panel is drawn empty and the others keep
+    # their own positions and labels.
+    by_tel = {r["telnum"]: r for r in tel_results}
+    missing = [t for t in TEL_IDS if t not in by_tel]
+    if missing:
+        log.info("Mount %d: no data for tel %s, left empty in plots",
+                 mountnum, ", ".join(str(t) for t in missing))
+    extra = sorted(set(by_tel) - set(TEL_IDS))
+    if extra:
+        log.warning("Mount %d: unexpected camnum %s, not plotted", mountnum,
+                    ", ".join(str(t) for t in extra))
+
+    no_data = np.full(N_CROPS, np.nan)
+    empty_df = pd.DataFrame(columns=["camnum", "cropid", "fwhm", "airmass"])
+
+    def per_tel(key, fill):
+        return [by_tel[t][key] if t in by_tel else fill for t in TEL_IDS]
+
+    cropfwhm = per_tel("cropfwhm", no_data)
+    cropsfwhm = per_tel("cropsfwhm", no_data)
+    axratio = per_tel("axratio", no_data)
+    tel_dfs = per_tel("tel_df", empty_df)
 
     common = dict(mountnum=mountnum, time_span_stamp=time_span_stamp, outdir=outdir)
 
@@ -247,12 +338,7 @@ def save_telstats(tel_results: list[dict], time_span_stamp: tuple,
 
 def main(argv=None) -> None:
     args = parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(levelname)s: %(message)s",
-    )
-    # Keep third-party libraries quiet even in verbose mode.
-    logging.getLogger("matplotlib").setLevel(logging.WARNING)
+    setup_logging(args.verbose)
 
     timestamp = datetime.now().strftime("%y%m%d%H%M")
     time_span_stamp = pla.generate_time_span_str(startdate=args.startdate,
@@ -268,7 +354,7 @@ def main(argv=None) -> None:
         startdate=args.startdate,
         enddate=args.enddate,
     )
-    validate_vimg_df(vimg_df)
+    vimg_df = validate_vimg_df(vimg_df)
     log.info("Loaded %d visit-image rows", len(vimg_df))
 
     all_tel_results = []
@@ -287,7 +373,8 @@ def main(argv=None) -> None:
               property_name=VIMG_FWHM_PROPERTY,
               time_span_stamp=time_span_stamp,
               outdir=outdir,
-              colorindex=None)
+              colorindex=None,
+              ylim=TELSTATS_YLIM)
 
     save_telstats(all_tel_results, time_span_stamp, outdir)
     log.info("Finished: %d telescopes analysed.", len(all_tel_results))
